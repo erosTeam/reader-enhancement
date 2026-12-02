@@ -831,13 +831,12 @@ void PrepareMindSporeTile(
     const MindSporeContract &contract,
     int inputX,
     int inputY,
-    std::vector<float> &tile)
+    float *tile)
 {
     const size_t planeElements =
         static_cast<size_t>(contract.inputSize) * contract.inputSize;
     constexpr float inverseByte = 1.0f / 255.0f;
     if (task.modelKind == ModelKind::Luminance) {
-        tile.resize(planeElements);
         for (int localY = 0; localY < contract.inputSize; ++localY) {
             const int sourceY =
                 std::clamp(inputY + localY - contract.prepadding, 0, task.height - 1);
@@ -885,13 +884,13 @@ void PrepareMindSporeTile(
                 const size_t tileOffset =
                     static_cast<size_t>(localY) * contract.inputSize + localX;
                 vst1q_f32(
-                    tile.data() + tileOffset,
+                    tile + tileOffset,
                     convertLuma(
                         vmovl_u16(vget_low_u16(red16)),
                         vmovl_u16(vget_low_u16(green16)),
                         vmovl_u16(vget_low_u16(blue16))));
                 vst1q_f32(
-                    tile.data() + tileOffset + 4,
+                    tile + tileOffset + 4,
                     convertLuma(
                         vmovl_u16(vget_high_u16(red16)),
                         vmovl_u16(vget_high_u16(green16)),
@@ -913,7 +912,6 @@ void PrepareMindSporeTile(
         }
         return;
     }
-    tile.resize(planeElements * 3);
     for (int localY = 0; localY < contract.inputSize; ++localY) {
         const int sourceY =
             std::clamp(inputY + localY - contract.prepadding, 0, task.height - 1);
@@ -940,22 +938,22 @@ void PrepareMindSporeTile(
             const uint16x8_t green16 = vmovl_u8(rgba.val[1]);
             const uint16x8_t blue16 = vmovl_u8(rgba.val[2]);
             vst1q_f32(
-                tile.data() + tileOffset,
+                tile + tileOffset,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(red16))), scale));
             vst1q_f32(
-                tile.data() + tileOffset + 4,
+                tile + tileOffset + 4,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(red16))), scale));
             vst1q_f32(
-                tile.data() + planeElements + tileOffset,
+                tile + planeElements + tileOffset,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(green16))), scale));
             vst1q_f32(
-                tile.data() + planeElements + tileOffset + 4,
+                tile + planeElements + tileOffset + 4,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(green16))), scale));
             vst1q_f32(
-                tile.data() + planeElements * 2 + tileOffset,
+                tile + planeElements * 2 + tileOffset,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(blue16))), scale));
             vst1q_f32(
-                tile.data() + planeElements * 2 + tileOffset + 4,
+                tile + planeElements * 2 + tileOffset + 4,
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(blue16))), scale));
         }
 #endif
@@ -1248,7 +1246,6 @@ bool RunMindSporeUpscale(UpscaleTask &task)
     } else {
         task.output.assign(outputBytes, 255);
     }
-    std::vector<float> tile;
     for (int inputY = 0; inputY < task.height; inputY += contract.tileSize) {
         const int tileHeight = std::min(contract.tileSize, task.height - inputY);
         for (int inputX = 0; inputX < task.width; inputX += contract.tileSize) {
@@ -1256,13 +1253,14 @@ bool RunMindSporeUpscale(UpscaleTask &task)
                 return false;
             }
             const int tileWidth = std::min(contract.tileSize, task.width - inputX);
-            PrepareMindSporeTile(task, contract, inputX, inputY, tile);
             void *inputData = OH_AI_TensorGetMutableData(inputs.handle_list[0]);
             if (inputData == nullptr) {
                 task.error = "MindSpore NNRT input buffer is unavailable";
                 return false;
             }
-            std::memcpy(inputData, tile.data(), tile.size() * sizeof(float));
+            // ValidateMindSporeInput checked the fixed-shape FP32 tensor. Fill its owned storage
+            // directly while holding gMindSporeMutex, before the synchronous prediction.
+            PrepareMindSporeTile(task, contract, inputX, inputY, static_cast<float *>(inputData));
             OH_AI_TensorHandleArray outputs = {0, nullptr};
             const SteadyClock::time_point predictionStartedAt = SteadyClock::now();
             const OH_AI_Status status = OH_AI_ModelPredict(model, inputs, &outputs, nullptr, nullptr);
