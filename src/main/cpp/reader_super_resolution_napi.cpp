@@ -135,6 +135,8 @@ enum class ModelKind : int {
     Luminance = 2,
     RealCugan = 3,
     Waifu2xCunet = 4,
+    Waifu2xCunetNoise2 = 5,
+    MangaJaNai12 = 6,
 };
 
 enum class BackendPreference : int {
@@ -144,11 +146,14 @@ enum class BackendPreference : int {
 };
 
 struct MindSporeContract {
-    int inputSize = 0;
-    int outputSize = 0;
+    int inputWidth = 0;
+    int inputHeight = 0;
+    int outputWidth = 0;
+    int outputHeight = 0;
     int inputChannels = 0;
     int outputChannels = 0;
-    int tileSize = 0;
+    int tileWidth = 0;
+    int tileHeight = 0;
     int prepadding = 0;
     int outputCrop = 0;
 };
@@ -585,28 +590,32 @@ void ResetCachedMindSporeRuntime()
 bool ResolveMindSporeContract(UpscaleTask &task, MindSporeContract &contract)
 {
     if (task.modelKind == ModelKind::RealEsrgan) {
-        contract = {180, 360, 3, 3, 160, 10, 20};
+        contract = {180, 180, 360, 360, 3, 3, 160, 160, 10, 20};
         return true;
     }
     if (task.modelKind == ModelKind::Waifu2x) {
         // upconv7 uses six valid 3x3 convolutions followed by a stride-2 deconvolution.
         // A 156px input therefore returns the 284px result for the centered 142px tile directly.
-        contract = {156, 284, 3, 3, 142, 7, 0};
+        contract = {156, 156, 284, 284, 3, 3, 142, 142, 7, 0};
         return true;
     }
     if (task.modelKind == ModelKind::Luminance) {
         // ESPCN preserves the fixed input extent. Crop the 4px context on each side after 2x output.
-        contract = {180, 360, 1, 1, 172, 4, 8};
+        contract = {180, 180, 360, 360, 1, 1, 172, 172, 4, 8};
         return true;
     }
     if (task.modelKind == ModelKind::RealCugan) {
         // Preserve the existing Reader 128 px tile plus 18 px context contract.
-        contract = {164, 256, 3, 3, 128, 18, 0};
+        contract = {164, 164, 256, 256, 3, 3, 128, 128, 18, 0};
         return true;
     }
-    if (task.modelKind == ModelKind::Waifu2xCunet) {
+    if (task.modelKind == ModelKind::MangaJaNai12) {
+        contract = {196, 260, 392, 520, 3, 3, 176, 240, 10, 20};
+        return true;
+    }
+    if (task.modelKind == ModelKind::Waifu2xCunet || task.modelKind == ModelKind::Waifu2xCunetNoise2) {
         // CUNet returns the centered 256 px result for the Reader's 128 px tile plus 18 px context.
-        contract = {164, 256, 3, 3, 128, 18, 0};
+        contract = {164, 164, 256, 256, 3, 3, 128, 128, 18, 0};
         return true;
     }
     task.error = "MindSpore NNRT model kind is unsupported";
@@ -653,7 +662,7 @@ bool ValidateMindSporeInput(
     const MindSporeContract &contract)
 {
     const int64_t expectedElements =
-        static_cast<int64_t>(contract.inputSize) * contract.inputSize * contract.inputChannels;
+        static_cast<int64_t>(contract.inputWidth) * contract.inputHeight * contract.inputChannels;
     const size_t expectedBytes = static_cast<size_t>(expectedElements) * sizeof(float);
     if (input == nullptr ||
         OH_AI_TensorGetDataType(input) != OH_AI_DATATYPE_NUMBERTYPE_FLOAT32 ||
@@ -673,7 +682,7 @@ bool ValidateMindSporeCunetDevice(
     const MindSporeContract &contract,
     const std::string &rejectionKey)
 {
-    if (task.modelKind != ModelKind::Waifu2xCunet) {
+    if (task.modelKind != ModelKind::Waifu2xCunet && task.modelKind != ModelKind::Waifu2xCunetNoise2) {
         return true;
     }
     auto *inputData = static_cast<float *>(OH_AI_TensorGetMutableData(inputs.handle_list[0]));
@@ -690,7 +699,7 @@ bool ValidateMindSporeCunetDevice(
     const OH_AI_Status status = OH_AI_ModelPredict(model, inputs, &outputs, nullptr, nullptr);
     const int64_t elapsedMs = ElapsedMilliseconds(startedAt);
     const int64_t expectedElements =
-        static_cast<int64_t>(contract.outputSize) * contract.outputSize * contract.outputChannels;
+        static_cast<int64_t>(contract.outputWidth) * contract.outputHeight * contract.outputChannels;
     if (status != OH_AI_STATUS_SUCCESS || outputs.handle_num < 1 || outputs.handle_list == nullptr ||
         outputs.handle_list[0] == nullptr ||
         OH_AI_TensorGetDataType(outputs.handle_list[0]) != OH_AI_DATATYPE_NUMBERTYPE_FLOAT32 ||
@@ -715,10 +724,15 @@ bool ValidateMindSporeCunetDevice(
         0, 127, 128, 255, 32768, 65535, 65536,
         65663, 98304, 131071, 131072, 163840, 196607,
     };
-    constexpr float probeExpected[] = {
+    constexpr float probeNoise0[] = {
         0.762309f, 0.099176f, 0.123463f, 0.408622f, 0.772172f, 0.436751f,
         0.946322f, 0.259907f, 0.699357f, 0.372145f, 0.241364f, 0.842830f, 0.520484f,
     };
+    constexpr float probeNoise2[] = {
+        0.742100f, 0.195233f, 0.190957f, 0.280959f, 0.746399f, 0.413510f,
+        0.839040f, 0.310110f, 0.693235f, 0.231119f, 0.221156f, 0.842480f, 0.436988f,
+    };
+    const float *probeExpected = task.modelKind == ModelKind::Waifu2xCunetNoise2 ? probeNoise2 : probeNoise0;
     float maximumProbeError = 0.0f;
     for (size_t index = 0; index < std::size(probeIndices); ++index) {
         maximumProbeError = std::max(
@@ -834,17 +848,17 @@ void PrepareMindSporeTile(
     float *tile)
 {
     const size_t planeElements =
-        static_cast<size_t>(contract.inputSize) * contract.inputSize;
+        static_cast<size_t>(contract.inputWidth) * contract.inputHeight;
     constexpr float inverseByte = 1.0f / 255.0f;
     if (task.modelKind == ModelKind::Luminance) {
-        for (int localY = 0; localY < contract.inputSize; ++localY) {
+        for (int localY = 0; localY < contract.inputHeight; ++localY) {
             const int sourceY =
                 std::clamp(inputY + localY - contract.prepadding, 0, task.height - 1);
             int localX = 0;
 #if defined(__aarch64__)
             const int sourceStartX = inputX - contract.prepadding;
             const int contiguousStart = std::max(0, -sourceStartX);
-            const int contiguousEnd = std::min(contract.inputSize, task.width - sourceStartX);
+            const int contiguousEnd = std::min(contract.inputWidth, task.width - sourceStartX);
             for (; localX < contiguousStart; ++localX) {
                 const int sourceX = std::clamp(sourceStartX + localX, 0, task.width - 1);
                 const size_t sourceOffset =
@@ -852,7 +866,7 @@ void PrepareMindSporeTile(
                 const float red = task.input[sourceOffset] * inverseByte;
                 const float green = task.input[sourceOffset + 1] * inverseByte;
                 const float blue = task.input[sourceOffset + 2] * inverseByte;
-                tile[static_cast<size_t>(localY) * contract.inputSize + localX] =
+                tile[static_cast<size_t>(localY) * contract.inputWidth + localX] =
                     (65.481f * red + 128.553f * green + 24.966f * blue + 16.0f) *
                     inverseByte;
             }
@@ -882,7 +896,7 @@ void PrepareMindSporeTile(
                     return vmulq_f32(luma, byteScale);
                 };
                 const size_t tileOffset =
-                    static_cast<size_t>(localY) * contract.inputSize + localX;
+                    static_cast<size_t>(localY) * contract.inputWidth + localX;
                 vst1q_f32(
                     tile + tileOffset,
                     convertLuma(
@@ -897,7 +911,7 @@ void PrepareMindSporeTile(
                         vmovl_u16(vget_high_u16(blue16))));
             }
 #endif
-            for (; localX < contract.inputSize; ++localX) {
+            for (; localX < contract.inputWidth; ++localX) {
                 const int sourceX =
                     std::clamp(inputX + localX - contract.prepadding, 0, task.width - 1);
                 const size_t sourceOffset =
@@ -905,25 +919,25 @@ void PrepareMindSporeTile(
                 const float red = task.input[sourceOffset] * inverseByte;
                 const float green = task.input[sourceOffset + 1] * inverseByte;
                 const float blue = task.input[sourceOffset + 2] * inverseByte;
-                tile[static_cast<size_t>(localY) * contract.inputSize + localX] =
+                tile[static_cast<size_t>(localY) * contract.inputWidth + localX] =
                     (65.481f * red + 128.553f * green + 24.966f * blue + 16.0f) *
                     inverseByte;
             }
         }
         return;
     }
-    for (int localY = 0; localY < contract.inputSize; ++localY) {
+    for (int localY = 0; localY < contract.inputHeight; ++localY) {
         const int sourceY =
             std::clamp(inputY + localY - contract.prepadding, 0, task.height - 1);
         int localX = 0;
 #if defined(__aarch64__)
         const int sourceStartX = inputX - contract.prepadding;
         const int contiguousStart = std::max(0, -sourceStartX);
-        const int contiguousEnd = std::min(contract.inputSize, task.width - sourceStartX);
+        const int contiguousEnd = std::min(contract.inputWidth, task.width - sourceStartX);
         for (; localX < contiguousStart; ++localX) {
             const int sourceX = std::clamp(sourceStartX + localX, 0, task.width - 1);
             const size_t sourceOffset = static_cast<size_t>(sourceY) * task.stride + sourceX * 4;
-            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputSize + localX;
+            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputWidth + localX;
             tile[tileOffset] = task.input[sourceOffset] * inverseByte;
             tile[planeElements + tileOffset] = task.input[sourceOffset + 1] * inverseByte;
             tile[planeElements * 2 + tileOffset] = task.input[sourceOffset + 2] * inverseByte;
@@ -932,7 +946,7 @@ void PrepareMindSporeTile(
         for (; localX + 8 <= contiguousEnd; localX += 8) {
             const int sourceX = sourceStartX + localX;
             const size_t sourceOffset = static_cast<size_t>(sourceY) * task.stride + sourceX * 4;
-            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputSize + localX;
+            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputWidth + localX;
             const uint8x8x4_t rgba = vld4_u8(task.input.data() + sourceOffset);
             const uint16x8_t red16 = vmovl_u8(rgba.val[0]);
             const uint16x8_t green16 = vmovl_u8(rgba.val[1]);
@@ -957,11 +971,11 @@ void PrepareMindSporeTile(
                 vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(blue16))), scale));
         }
 #endif
-        for (; localX < contract.inputSize; ++localX) {
+        for (; localX < contract.inputWidth; ++localX) {
             const int sourceX =
                 std::clamp(inputX + localX - contract.prepadding, 0, task.width - 1);
             const size_t sourceOffset = static_cast<size_t>(sourceY) * task.stride + sourceX * 4;
-            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputSize + localX;
+            const size_t tileOffset = static_cast<size_t>(localY) * contract.inputWidth + localX;
             tile[tileOffset] = task.input[sourceOffset] * inverseByte;
             tile[planeElements + tileOffset] = task.input[sourceOffset + 1] * inverseByte;
             tile[planeElements * 2 + tileOffset] = task.input[sourceOffset + 2] * inverseByte;
@@ -1066,7 +1080,7 @@ void WriteMindSporeTile(
     int tileHeight)
 {
     const size_t planeElements =
-        static_cast<size_t>(contract.outputSize) * contract.outputSize;
+        static_cast<size_t>(contract.outputWidth) * contract.outputHeight;
     const int outputWidth = task.width * kScale;
     const int writeWidth = tileWidth * kScale;
     const int writeHeight = tileHeight * kScale;
@@ -1076,7 +1090,7 @@ void WriteMindSporeTile(
         constexpr float inverseByte = 1.0f / 255.0f;
         for (int y = 0; y < writeHeight; ++y) {
             const size_t tensorRow =
-                static_cast<size_t>(contract.outputCrop + y) * contract.outputSize +
+                static_cast<size_t>(contract.outputCrop + y) * contract.outputWidth +
                 contract.outputCrop;
             const int globalY = outputY + y;
             int x = 0;
@@ -1177,7 +1191,7 @@ void WriteMindSporeTile(
     }
     for (int y = 0; y < writeHeight; ++y) {
         const size_t tensorRow =
-            static_cast<size_t>(contract.outputCrop + y) * contract.outputSize +
+            static_cast<size_t>(contract.outputCrop + y) * contract.outputWidth +
             contract.outputCrop;
         const size_t targetRow =
             (static_cast<size_t>(outputY + y) * outputWidth + outputX) * 4;
@@ -1246,13 +1260,13 @@ bool RunMindSporeUpscale(UpscaleTask &task)
     } else {
         task.output.assign(outputBytes, 255);
     }
-    for (int inputY = 0; inputY < task.height; inputY += contract.tileSize) {
-        const int tileHeight = std::min(contract.tileSize, task.height - inputY);
-        for (int inputX = 0; inputX < task.width; inputX += contract.tileSize) {
+    for (int inputY = 0; inputY < task.height; inputY += contract.tileHeight) {
+        const int tileHeight = std::min(contract.tileHeight, task.height - inputY);
+        for (int inputX = 0; inputX < task.width; inputX += contract.tileWidth) {
             if (!WaitUntilInferenceAllowed(task)) {
                 return false;
             }
-            const int tileWidth = std::min(contract.tileSize, task.width - inputX);
+            const int tileWidth = std::min(contract.tileWidth, task.width - inputX);
             void *inputData = OH_AI_TensorGetMutableData(inputs.handle_list[0]);
             if (inputData == nullptr) {
                 task.error = "MindSpore NNRT input buffer is unavailable";
@@ -1272,7 +1286,7 @@ bool RunMindSporeUpscale(UpscaleTask &task)
             }
             OH_AI_TensorHandle output = outputs.handle_list[0];
             const int64_t expectedElements =
-                static_cast<int64_t>(contract.outputSize) * contract.outputSize *
+                static_cast<int64_t>(contract.outputWidth) * contract.outputHeight *
                 contract.outputChannels;
             const size_t expectedBytes = static_cast<size_t>(expectedElements) * sizeof(float);
             if (output == nullptr ||
@@ -3929,7 +3943,7 @@ napi_value UpscaleRgba(napi_env env, napi_callback_info info)
         !GetInt(env, argv[14], task->effectStrengthPercent) ||
         requestId <= 0 ||
         modelKind < static_cast<int>(ModelKind::Waifu2x) ||
-        modelKind > static_cast<int>(ModelKind::Waifu2xCunet) ||
+        modelKind > static_cast<int>(ModelKind::Waifu2xCunetNoise2) ||
         backendPreference < static_cast<int>(BackendPreference::Automatic) ||
         backendPreference > static_cast<int>(BackendPreference::Cpu)) {
         delete task;
@@ -4256,7 +4270,7 @@ napi_value UpscaleMindSporeRgba(napi_env env, napi_callback_info info)
         !GetInt64(env, argv[6], requestId) || requestId <= 0 ||
         !GetInt(env, argv[7], task->effectStrengthPercent) ||
         modelKind < static_cast<int>(ModelKind::Waifu2x) ||
-        modelKind > static_cast<int>(ModelKind::Waifu2xCunet)) {
+        modelKind > static_cast<int>(ModelKind::MangaJaNai12)) {
         delete task;
         napi_throw_type_error(env, nullptr, "invalid MindSpore NNRT upscale argument type");
         return nullptr;
@@ -4354,7 +4368,7 @@ napi_value PrepareModel(napi_env env, napi_callback_info info)
         !GetInt(env, argv[5], task->prepadding) ||
         !GetInt(env, argv[6], task->threads) ||
         modelKind < static_cast<int>(ModelKind::Waifu2x) ||
-        modelKind > static_cast<int>(ModelKind::Waifu2xCunet) ||
+        modelKind > static_cast<int>(ModelKind::Waifu2xCunetNoise2) ||
         backendPreference < static_cast<int>(BackendPreference::Automatic) ||
         backendPreference > static_cast<int>(BackendPreference::Cpu)) {
         delete task;
@@ -4413,7 +4427,7 @@ napi_value PrepareMindSporeModelNapi(napi_env env, napi_callback_info info)
     task->modelPath = GetString(env, argv[0]);
     if (!GetInt(env, argv[1], modelKind) ||
         modelKind < static_cast<int>(ModelKind::Waifu2x) ||
-        modelKind > static_cast<int>(ModelKind::Waifu2xCunet) ||
+        modelKind > static_cast<int>(ModelKind::MangaJaNai12) ||
         task->modelPath.empty()) {
         delete task;
         napi_throw_type_error(env, nullptr, "MindSpore NNRT model path and kind are required");
